@@ -211,8 +211,16 @@ struct BaseReaderHandler {
     /// enabled via kParseNumbersAsStringsFlag, string is not null-terminated (use length)
     bool RawNumber(const Ch* str, SizeType len, bool copy) { return static_cast<Override&>(*this).String(str, len, copy); }
     bool String(const Ch*, SizeType, bool) { return static_cast<Override&>(*this).Default(); }
+    // Mask-aware overload: escapedSlashMask bit i is set when output byte i is a '/'
+    // that was protected by a backslash ('\/') in the input. Default handlers ignore it.
+    bool String(const Ch* str, SizeType len, bool copy, unsigned /*escapedSlashMask*/) {
+        return static_cast<Override&>(*this).String(str, len, copy);
+    }
     bool StartObject() { return static_cast<Override&>(*this).Default(); }
     bool Key(const Ch* str, SizeType len, bool copy) { return static_cast<Override&>(*this).String(str, len, copy); }
+    bool Key(const Ch* str, SizeType len, bool copy, unsigned /*escapedSlashMask*/) {
+        return static_cast<Override&>(*this).Key(str, len, copy);
+    }
     bool EndObject(SizeType) { return static_cast<Override&>(*this).Default(); }
     bool StartArray() { return static_cast<Override&>(*this).Default(); }
     bool EndArray(SizeType) { return static_cast<Override&>(*this).Default(); }
@@ -222,6 +230,57 @@ struct BaseReaderHandler {
 // StreamLocalCopy
 
 namespace internal {
+
+// Detects whether Handler implements the mask-aware overload
+// String(const Ch*, SizeType, bool, unsigned). The 4th argument carries the
+// escaped-slash mask: bit i set means output byte i is a '/' that was
+// protected by a backslash ('\/') in the input.
+template <typename Handler, typename Ch>
+struct HasMaskedStringEvent {
+    typedef char Yes[1];
+    typedef char No[2];
+    template <typename U, U> struct ReallyHas;
+    template <typename U> static Yes& Test(ReallyHas<bool (U::*)(const Ch*, SizeType, bool, unsigned), &U::String>*);
+    template <typename U> static No& Test(...);
+    enum { Value = sizeof(Test<Handler>(0)) == sizeof(Yes) };
+};
+
+// Same detection for Key(const Ch*, SizeType, bool, unsigned).
+template <typename Handler, typename Ch>
+struct HasMaskedKeyEvent {
+    typedef char Yes[1];
+    typedef char No[2];
+    template <typename U, U> struct ReallyHas;
+    template <typename U> static Yes& Test(ReallyHas<bool (U::*)(const Ch*, SizeType, bool, unsigned), &U::Key>*);
+    template <typename U> static No& Test(...);
+    enum { Value = sizeof(Test<Handler>(0)) == sizeof(Yes) };
+};
+
+template <typename Handler, typename Ch>
+inline bool CallStringEvent(Handler& handler, const Ch* str, SizeType length, bool copy, unsigned escapedSlashMask, BoolType<true>) {
+    return handler.String(str, length, copy, escapedSlashMask);
+}
+template <typename Handler, typename Ch>
+inline bool CallStringEvent(Handler& handler, const Ch* str, SizeType length, bool copy, unsigned, BoolType<false>) {
+    return handler.String(str, length, copy);
+}
+template <typename Handler, typename Ch>
+inline bool CallStringEvent(Handler& handler, const Ch* str, SizeType length, bool copy, unsigned escapedSlashMask) {
+    return CallStringEvent(handler, str, length, copy, escapedSlashMask, BoolType<HasMaskedStringEvent<Handler, Ch>::Value>());
+}
+
+template <typename Handler, typename Ch>
+inline bool CallKeyEvent(Handler& handler, const Ch* str, SizeType length, bool copy, unsigned escapedSlashMask, BoolType<true>) {
+    return handler.Key(str, length, copy, escapedSlashMask);
+}
+template <typename Handler, typename Ch>
+inline bool CallKeyEvent(Handler& handler, const Ch* str, SizeType length, bool copy, unsigned, BoolType<false>) {
+    return handler.Key(str, length, copy);
+}
+template <typename Handler, typename Ch>
+inline bool CallKeyEvent(Handler& handler, const Ch* str, SizeType length, bool copy, unsigned escapedSlashMask) {
+    return CallKeyEvent(handler, str, length, copy, escapedSlashMask, BoolType<HasMaskedKeyEvent<Handler, Ch>::Value>());
+}
 
 template<typename Stream, int = StreamTraits<Stream>::copyOptimization>
 class StreamLocalCopy;
@@ -754,7 +813,7 @@ private:
         }
 
         for (SizeType memberCount = 0;;) {
-            if (RAPIDJSON_UNLIKELY(is.Peek() != '"'))
+            if (RAPIDJSON_UNLIKELY(is.Peek() != '"' && is.Peek() != '\''))
                 RAPIDJSON_PARSE_ERROR(kParseErrorObjectMissName, is.Tell());
 
             ParseString<parseFlags>(is, handler, true);
@@ -954,41 +1013,61 @@ private:
         SizeType length_;
     };
 
+    // Record the output byte position of a slash that was protected by a
+    // backslash ('\/') in the input. Only output streams that report their
+    // current length (StackStream) can track positions; other streams (e.g.
+    // in-situ) simply do not record a mask.
+    template <typename OutputStream>
+    static RAPIDJSON_FORCEINLINE void RecordEscapedSlash(OutputStream&, unsigned&) {}
+
+    template <typename CharType>
+    static RAPIDJSON_FORCEINLINE void RecordEscapedSlash(StackStream<CharType>& os, unsigned& escapedSlashMask) {
+        const size_t pos = os.Length();   // Position of the '/' about to be written.
+        if (pos < 32)
+            escapedSlashMask |= (1u << pos);
+    }
+
     // Parse string and generate String event. Different code paths for kParseInsituFlag.
+    // The opening quote may be '"' (standard JSON) or '\'' (lenient single-quoted string);
+    // the decoded value never includes the quote character.
     template<unsigned parseFlags, typename InputStream, typename Handler>
     void ParseString(InputStream& is, Handler& handler, bool isKey = false) {
         internal::StreamLocalCopy<InputStream> copy(is);
         InputStream& s(copy.s);
 
-        RAPIDJSON_ASSERT(s.Peek() == '\"');
-        s.Take();  // Skip '\"'
+        RAPIDJSON_ASSERT(s.Peek() == '\"' || s.Peek() == '\'');
+        const Ch quote = s.Take();  // Skip the opening quote.
 
+        unsigned escapedSlashMask = 0;
         bool success = false;
         if (parseFlags & kParseInsituFlag) {
             typename InputStream::Ch *head = s.PutBegin();
-            ParseStringToStream<parseFlags, SourceEncoding, SourceEncoding>(s, s);
+            ParseStringToStream<parseFlags, SourceEncoding, SourceEncoding>(s, s, quote, escapedSlashMask);
             RAPIDJSON_PARSE_ERROR_EARLY_RETURN_VOID;
             size_t length = s.PutEnd(head) - 1;
             RAPIDJSON_ASSERT(length <= 0xFFFFFFFF);
             const typename TargetEncoding::Ch* const str = reinterpret_cast<typename TargetEncoding::Ch*>(head);
-            success = (isKey ? handler.Key(str, SizeType(length), false) : handler.String(str, SizeType(length), false));
+            success = (isKey ? internal::CallKeyEvent<Handler, typename TargetEncoding::Ch>(handler, str, SizeType(length), false, escapedSlashMask)
+                             : internal::CallStringEvent<Handler, typename TargetEncoding::Ch>(handler, str, SizeType(length), false, escapedSlashMask));
         }
         else {
             StackStream<typename TargetEncoding::Ch> stackStream(stack_);
-            ParseStringToStream<parseFlags, SourceEncoding, TargetEncoding>(s, stackStream);
+            ParseStringToStream<parseFlags, SourceEncoding, TargetEncoding>(s, stackStream, quote, escapedSlashMask);
             RAPIDJSON_PARSE_ERROR_EARLY_RETURN_VOID;
             SizeType length = static_cast<SizeType>(stackStream.Length()) - 1;
             const typename TargetEncoding::Ch* const str = stackStream.Pop();
-            success = (isKey ? handler.Key(str, length, true) : handler.String(str, length, true));
+            success = (isKey ? internal::CallKeyEvent<Handler, typename TargetEncoding::Ch>(handler, str, length, true, escapedSlashMask)
+                             : internal::CallStringEvent<Handler, typename TargetEncoding::Ch>(handler, str, length, true, escapedSlashMask));
         }
         if (RAPIDJSON_UNLIKELY(!success))
             RAPIDJSON_PARSE_ERROR(kParseErrorTermination, s.Tell());
     }
 
     // Parse string to an output is
-    // This function handles the prefix/suffix double quotes, escaping, and optional encoding validation.
+    // This function handles the prefix/suffix quotes, escaping, and optional encoding validation.
+    // escapedSlashMask receives one bit per output byte position of a '/' introduced by '\/'.
     template<unsigned parseFlags, typename SEncoding, typename TEncoding, typename InputStream, typename OutputStream>
-    RAPIDJSON_FORCEINLINE void ParseStringToStream(InputStream& is, OutputStream& os) {
+    RAPIDJSON_FORCEINLINE void ParseStringToStream(InputStream& is, OutputStream& os, Ch quote, unsigned& escapedSlashMask) {
 //!@cond RAPIDJSON_HIDDEN_FROM_DOXYGEN
 #define Z16 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
         static const char escape[256] = {
@@ -1003,7 +1082,9 @@ private:
 
         for (;;) {
             // Scan and copy string before "\\\"" or < 0x20. This is an optional optimzation.
-            if (!(parseFlags & kParseValidateEncodingFlag))
+            // The SIMD scanners only stop at '"' and would swallow a closing '\'', so they
+            // must be bypassed for single-quoted strings.
+            if (!(parseFlags & kParseValidateEncodingFlag) && quote == '\"')
                 ScanCopyUnescapedString(is, os);
 
             Ch c = is.Peek();
@@ -1013,6 +1094,8 @@ private:
                 Ch e = is.Peek();
                 if ((sizeof(Ch) == 1 || unsigned(e) < 256) && RAPIDJSON_LIKELY(escape[static_cast<unsigned char>(e)])) {
                     is.Take();
+                    if (e == '/')    // '\/': remember the output position of the protected slash
+                        RecordEscapedSlash(os, escapedSlashMask);
                     os.Put(static_cast<typename TEncoding::Ch>(escape[static_cast<unsigned char>(e)]));
                 }
                 else if ((parseFlags & kParseEscapedApostropheFlag) && RAPIDJSON_LIKELY(e == '\'')) { // Allow escaped apostrophe
@@ -1046,7 +1129,7 @@ private:
                 else
                     RAPIDJSON_PARSE_ERROR(kParseErrorStringEscapeInvalid, escapeOffset);
             }
-            else if (RAPIDJSON_UNLIKELY(c == '"')) {    // Closing double quote
+            else if (RAPIDJSON_UNLIKELY(c == quote)) {    // Closing quote ('"' or '\'')
                 is.Take();
                 os.Put('\0');   // null-terminate the string
                 return;
@@ -1755,6 +1838,7 @@ private:
             case 't': ParseTrue  <parseFlags>(is, handler); break;
             case 'f': ParseFalse <parseFlags>(is, handler); break;
             case '"': ParseString<parseFlags>(is, handler); break;
+            case '\'': ParseString<parseFlags>(is, handler); break;
             case '{': ParseObject<parseFlags>(is, handler); break;
             case '[': ParseArray <parseFlags>(is, handler); break;
             default :
@@ -1823,7 +1907,7 @@ private:
         static const unsigned char tokenMap[256] = {
             N16, // 00~0F
             N16, // 10~1F
-            N, N, StringToken, N, N, N, N, N, N, N, N, N, CommaToken, N, N, N, // 20~2F
+            N, N, StringToken, N, N, N, N, StringToken, N, N, N, N, CommaToken, N, N, N, // 20~2F
             N, N, N, N, N, N, N, N, N, N, ColonToken, N, N, N, N, N, // 30~3F
             N16, // 40~4F
             N, N, N, N, N, N, N, N, N, N, N, LeftBracketToken, N, RightBracketToken, N, N, // 50~5F

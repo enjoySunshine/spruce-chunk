@@ -208,6 +208,15 @@ public:
         return EndValue(WriteString(str, length));
     }
 
+    //! Mask-aware String event: escapedSlashMask bit i set means decoded byte i is a '/'
+    //! that was written as '\/' (backslash-protected) in the source, and must stay escaped.
+    bool String(const Ch* str, SizeType length, bool copy, unsigned escapedSlashMask) {
+        RAPIDJSON_ASSERT(str != 0);
+        (void)copy;
+        Prefix(kStringType);
+        return EndValue(WriteString(str, length, escapedSlashMask));
+    }
+
 #if RAPIDJSON_HAS_STDSTRING
     bool String(const std::basic_string<Ch>& str) {
         return String(str.data(), SizeType(str.size()));
@@ -221,6 +230,8 @@ public:
     }
 
     bool Key(const Ch* str, SizeType length, bool copy = false) { return String(str, length, copy); }
+
+    bool Key(const Ch* str, SizeType length, bool copy, unsigned escapedSlashMask) { return String(str, length, copy, escapedSlashMask); }
 
 #if RAPIDJSON_HAS_STDSTRING
     bool Key(const std::basic_string<Ch>& str)
@@ -381,6 +392,13 @@ protected:
     }
 
     bool WriteString(const Ch* str, SizeType length)  {
+        return WriteString(str, length, 0u);
+    }
+
+    //! Write a string, preserving '\/' protection for slash positions marked in escapedSlashMask.
+    //! A zero mask uses the original fast/SIMD path; a non-zero mask forces a byte-by-byte scan so
+    //! the marked '/' bytes are emitted as '\/' instead of a plain '/'.
+    bool WriteString(const Ch* str, SizeType length, unsigned escapedSlashMask)  {
         static const typename OutputStream::Ch hexDigits[16] = { '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F' };
         static const char escape[256] = {
 #define Z16 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
@@ -401,9 +419,17 @@ protected:
 
         PutUnsafe(*os_, '\"');
         GenericStringStream<SourceEncoding> is(str);
-        while (ScanWriteUnescapedString(is, length)) {
+        const bool masked = escapedSlashMask != 0;
+        while (masked ? (is.Tell() < length) : ScanWriteUnescapedString(is, length)) {
             const Ch c = is.Peek();
-            if (!TargetEncoding::supportUnicode && static_cast<unsigned>(c) >= 0x80) {
+            if (masked && sizeof(Ch) == 1 && static_cast<size_t>(is.Tell()) < 32 &&
+                c == '/' && (escapedSlashMask & (1u << static_cast<unsigned>(is.Tell())))) {
+                // A '/' that was protected by '\/' in the source: keep the protecting backslash.
+                is.Take();
+                PutUnsafe(*os_, '\\');
+                PutUnsafe(*os_, '/');
+            }
+            else if (!TargetEncoding::supportUnicode && static_cast<unsigned>(c) >= 0x80) {
                 // Unicode escaping
                 unsigned codepoint;
                 if (RAPIDJSON_UNLIKELY(!SourceEncoding::Decode(is, &codepoint)))

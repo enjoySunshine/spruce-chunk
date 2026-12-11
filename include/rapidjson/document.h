@@ -761,7 +761,7 @@ public:
                 data_  = *reinterpret_cast<const Data*>(&rhs.data_);
             }
             else
-                SetStringRaw(StringRef(rhs.GetString(), rhs.GetStringLength()), allocator);
+                SetStringRaw(StringRef(rhs.GetString(), rhs.GetStringLength()), allocator, rhs.GetEscapedSlashMask());
             break;
         default:
             data_.f.flags = rhs.data_.f.flags;
@@ -840,7 +840,8 @@ public:
     explicit GenericValue(StringRefType s) RAPIDJSON_NOEXCEPT : data_() { SetStringRaw(s); }
 
     //! Constructor for copy-string (i.e. do make a copy of string)
-    GenericValue(const Ch* s, SizeType length, Allocator& allocator) : data_() { SetStringRaw(StringRef(s, length), allocator); }
+    /*! \param escapedSlashMask bit i set means byte i is a '/' protected by '\/' in the source text. */
+    GenericValue(const Ch* s, SizeType length, Allocator& allocator, unsigned escapedSlashMask = 0) : data_() { SetStringRaw(StringRef(s, length), allocator, escapedSlashMask); }
 
     //! Constructor for copy-string (i.e. do make a copy of string)
     GenericValue(const Ch*s, Allocator& allocator) : data_() { SetStringRaw(StringRef(s), allocator); }
@@ -1956,7 +1957,8 @@ public:
                 return false;
             for (ConstMemberIterator m = MemberBegin(); m != MemberEnd(); ++m) {
                 RAPIDJSON_ASSERT(m->name.IsString()); // User may change the type of name by MemberIterator.
-                if (RAPIDJSON_UNLIKELY(!handler.Key(m->name.GetString(), m->name.GetStringLength(), (m->name.data_.f.flags & kCopyFlag) != 0)))
+                bool keyOk = internal::CallKeyEvent<Handler, Ch>(handler, m->name.GetString(), m->name.GetStringLength(), (m->name.data_.f.flags & kCopyFlag) != 0, m->name.GetEscapedSlashMask());
+                if (RAPIDJSON_UNLIKELY(!keyOk))
                     return false;
                 if (RAPIDJSON_UNLIKELY(!m->value.Accept(handler)))
                     return false;
@@ -1972,7 +1974,7 @@ public:
             return handler.EndArray(data_.a.size);
     
         case kStringType:
-            return handler.String(GetString(), GetStringLength(), (data_.f.flags & kCopyFlag) != 0);
+            return internal::CallStringEvent<Handler, Ch>(handler, GetString(), GetStringLength(), (data_.f.flags & kCopyFlag) != 0, GetEscapedSlashMask());
     
         default:
             RAPIDJSON_ASSERT(GetType() == kNumberType);
@@ -1999,6 +2001,9 @@ private:
         kStringFlag     = 0x0400,
         kCopyFlag       = 0x0800,
         kInlineStrFlag  = 0x1000,
+        // Bit i of the stored mask means decoded byte i is a '/' that was
+        // written as '\/' (backslash-protected) in the source text.
+        kEscapedSlashFlag = 0x2000,
 
         // Initial flags of different types.
         kNullFlag = kNullType,
@@ -2439,21 +2444,29 @@ private:
     }
 
     //! Initialize this value as copy string with initial data, without calling destructor.
-    void SetStringRaw(StringRefType s, Allocator& allocator) {
+    //! escapedSlashMask carries the '\/' protection mask (see kEscapedSlashFlag); a non-zero
+    //! mask forces the heap String layout because inline ShortString has no spare slot for it.
+    void SetStringRaw(StringRefType s, Allocator& allocator, unsigned escapedSlashMask = 0) {
         Ch* str = 0;
-        if (ShortString::Usable(s.length)) {
+        if (escapedSlashMask == 0 && ShortString::Usable(s.length)) {
             data_.f.flags = kShortStringFlag;
             data_.ss.SetLength(s.length);
             str = data_.ss.str;
             std::memmove(str, s, s.length * sizeof(Ch));
         } else {
-            data_.f.flags = kCopyStringFlag;
+            data_.f.flags = static_cast<uint16_t>(kCopyStringFlag | (escapedSlashMask != 0 ? kEscapedSlashFlag : 0));
             data_.s.length = s.length;
+            data_.s.hashcode = static_cast<SizeType>(escapedSlashMask);
             str = static_cast<Ch *>(allocator.Malloc((s.length + 1) * sizeof(Ch)));
             SetStringPointer(str);
             std::memcpy(str, s, s.length * sizeof(Ch));
         }
         str[s.length] = '\0';
+    }
+
+    //! Bit i set: decoded byte i is a '/' protected by '\/' in the source text.
+    unsigned GetEscapedSlashMask() const {
+        return (data_.f.flags & kEscapedSlashFlag) ? static_cast<unsigned>(data_.s.hashcode) : 0u;
     }
 
     //! Assignment without calling destructor
@@ -2835,8 +2848,15 @@ public:
     }
 
     bool String(const Ch* str, SizeType length, bool copy) { 
+        return String(str, length, copy, 0);
+    }
+
+    //! Mask-aware String event: escapedSlashMask bit i marks a '\/'-protected '/' at byte i.
+    bool String(const Ch* str, SizeType length, bool copy, unsigned escapedSlashMask) {
         if (copy) 
-            new (stack_.template Push<ValueType>()) ValueType(str, length, GetAllocator());
+            new (stack_.template Push<ValueType>()) ValueType(str, length, GetAllocator(), escapedSlashMask);
+        else if (escapedSlashMask != 0)
+            new (stack_.template Push<ValueType>()) ValueType(str, length, GetAllocator(), escapedSlashMask);
         else
             new (stack_.template Push<ValueType>()) ValueType(str, length);
         return true;
@@ -2845,6 +2865,8 @@ public:
     bool StartObject() { new (stack_.template Push<ValueType>()) ValueType(kObjectType); return true; }
     
     bool Key(const Ch* str, SizeType length, bool copy) { return String(str, length, copy); }
+
+    bool Key(const Ch* str, SizeType length, bool copy, unsigned escapedSlashMask) { return String(str, length, copy, escapedSlashMask); }
 
     bool EndObject(SizeType memberCount) {
         typename ValueType::Member* members = stack_.template Pop<typename ValueType::Member>(memberCount);

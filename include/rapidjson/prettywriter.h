@@ -114,6 +114,15 @@ public:
         return Base::EndValue(Base::WriteString(str, length));
     }
 
+    //! Mask-aware String event: escapedSlashMask bit i set means decoded byte i is a '/'
+    //! that was written as '\/' in the source and must stay escaped on output.
+    bool String(const Ch* str, SizeType length, bool copy, unsigned escapedSlashMask) {
+        RAPIDJSON_ASSERT(str != 0);
+        (void)copy;
+        PrettyPrefix(kStringType);
+        return Base::EndValue(Base::WriteString(str, length, escapedSlashMask));
+    }
+
 #if RAPIDJSON_HAS_STDSTRING
     bool String(const std::basic_string<Ch>& str) {
         return String(str.data(), SizeType(str.size()));
@@ -127,6 +136,8 @@ public:
     }
 
     bool Key(const Ch* str, SizeType length, bool copy = false) { return String(str, length, copy); }
+
+    bool Key(const Ch* str, SizeType length, bool copy, unsigned escapedSlashMask) { return String(str, length, copy, escapedSlashMask); }
 
 #if RAPIDJSON_HAS_STDSTRING
     bool Key(const std::basic_string<Ch>& str) {
